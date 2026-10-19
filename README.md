@@ -109,11 +109,33 @@ ccr
 | `PgUp/Dn`   | page up/down (10 rows)                  |
 | `/`         | filter: title, cwd, tool, nickname, or full-history content |
 | `Enter`     | resume selected session (live-checked)  |
+| `o` / `→`   | open in… — continue this conversation in another tool |
+| `y`         | yank last user prompt to the clipboard  |
 | `v`         | open session in [agx] (timeline viewer) |
 | `b`         | toggle bookmark (★ marker, persisted)   |
 | `n`         | set / edit / clear session nickname (yellow label) |
 | `?` / `F1`  | help overlay                            |
 | `q` / `Esc` / `Ctrl+C` | quit                         |
+
+`ccr` never captures the mouse, so click-drag text selection works with
+your terminal's native copy-paste anywhere in the picker. `y` is the
+shortcut for the common case: it copies the selected row's last user
+prompt (full text, not the truncated title) to the system clipboard via
+`pbcopy` / `wl-copy` / `xclip` / `xsel`.
+
+## Open in another tool
+
+Pick a session, press `o` (or `→`), and choose a different tool from the
+modal: ccr converts the full conversation into a prompt and launches that
+tool's CLI in the session's original working directory —
+`claude "<transcript>"`, `codex "<transcript>"`, `gemini "<transcript>"`,
+or `opencode --prompt "<transcript>"`. The receiving tool starts a **new**
+session that carries the old one's context, which is exactly what you want
+when a conversation has run out of road in one tool (or one model) and
+should continue in another. Transcripts longer than ~48k characters are
+trimmed from the oldest end (with a note saying so), so the prompt always
+fits every platform's argv limit. Enter still resumes in the original
+tool, unchanged.
 
 [agx]: https://github.com/brevity1swos/agx
 
@@ -213,9 +235,12 @@ pub trait Backend: Send + Sync {
     // (ccr export, ccr stats, and the TUI's full-history search warm-up).
     fn all_turns_at(&self, origin: &Path) -> Result<Vec<Turn>>;
 
+    fn open_with_prompt(&self, cwd: &Path, prompt: &str) -> std::process::Command;
+
     // Optional overrides with useful defaults:
     fn running(&self, s: &Session) -> Vec<String>;   // default: id-as-resume-arg pgrep match
     fn all_turns(&self, s: &Session) -> Result<Vec<Turn>>;  // default: all_turns_at(&s.origin)
+    fn show(&self, s: &Session) -> Result<String>;   // default: cat the origin file
 }
 ```
 
