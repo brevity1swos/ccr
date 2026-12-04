@@ -28,12 +28,14 @@ use crate::backends::{Backend, FullHistory, all, by_name, full_history};
 use crate::bookmarks;
 use crate::nicknames;
 use crate::session::{Role, Session};
-use crate::util::{project_basename, relative_time, truncate};
+use crate::util::{on_path, project_basename, relative_time, truncate};
 
 const PAGE_JUMP: i32 = 10;
 const PROJECT_COL_WIDTH: usize = 18;
 const PREVIEW_LINE_WIDTH: usize = 120;
 const PREVIEW_LINES_PER_TURN: usize = 8;
+const AGX_MISSING_HINT: &str =
+    " agx not on PATH — install from https://github.com/brevity1swos/agx ";
 
 fn dim<S: Into<std::borrow::Cow<'static, str>>>(s: S) -> Span<'static> {
     Span::styled(s, Style::default().fg(Color::DarkGray))
@@ -123,6 +125,8 @@ pub fn run(sessions: Vec<Session>, backends: &[Box<dyn Backend>]) -> Result<AppA
     }
     let mut filter = String::new();
     let mut mode = Mode::List;
+    // One-shot footer hint; cleared by the next keypress.
+    let mut status: Option<&'static str> = None;
     let mut bookmarked: HashSet<String> = bookmarks::load();
     let mut nicknames: HashMap<String, String> = nicknames::load();
 
@@ -196,6 +200,7 @@ pub fn run(sessions: Vec<Session>, backends: &[Box<dyn Backend>]) -> Result<AppA
                 &bookmarked,
                 &nicknames,
                 selected_count.as_deref(),
+                status,
             )
         })?;
 
@@ -213,6 +218,7 @@ pub fn run(sessions: Vec<Session>, backends: &[Box<dyn Backend>]) -> Result<AppA
         if is_interrupt(&key) {
             break AppAction::Quit;
         }
+        status = None;
 
         match &mode {
             Mode::Filter => match key.code {
@@ -305,7 +311,10 @@ pub fn run(sessions: Vec<Session>, backends: &[Box<dyn Backend>]) -> Result<AppA
                     if let Some(sel) = state.selected()
                         && let Some(s) = visible.get(sel)
                     {
-                        break AppAction::View((*s).clone());
+                        if on_path("agx") {
+                            break AppAction::View((*s).clone());
+                        }
+                        status = Some(AGX_MISSING_HINT);
                     }
                 }
                 KeyCode::Enter => {
@@ -408,6 +417,7 @@ fn ui(
     bookmarked: &HashSet<String>,
     nicknames: &HashMap<String, String>,
     selected_count: Option<&str>,
+    status: Option<&str>,
 ) {
     let size = f.area();
     let outer = Layout::default()
@@ -466,6 +476,10 @@ fn ui(
             Style::default().fg(Color::Yellow),
         ),
         Mode::Help => Span::styled(" ? / Esc to close ", Style::default().fg(Color::DarkGray)),
+        Mode::List if status.is_some() => Span::styled(
+            status.unwrap_or_default(),
+            Style::default().fg(Color::Yellow),
+        ),
         Mode::List => Span::styled(
             " Enter resume · v view · b bookmark · n nickname · / filter · ? help · q quit ",
             Style::default().fg(Color::DarkGray),
