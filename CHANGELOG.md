@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.11] - 2026-12-04
+
+### Features
+
+- *(opencode)* Resume OpenCode v2 sessions from the SQLite store
+- *(tui)* Open-in handoff, clipboard yank, native text selection
+- *(tui)* Always-visible search bar with multi-keyword matching
+
+### Build
+
+- *(deps)* Bump rusqlite to 0.43 for RUSTSEC-2026-0459
+
+
 ## [0.2.10] - 2026-12-04
 
 ### Bug Fixes
