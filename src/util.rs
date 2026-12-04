@@ -1,4 +1,5 @@
 use chrono::{DateTime, Local, TimeZone, Utc};
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
 
@@ -40,6 +41,28 @@ pub fn project_basename(p: &Path) -> String {
         .and_then(|n| n.to_str())
         .unwrap_or("?")
         .to_string()
+}
+
+/// Whether executable `name` can be found on `PATH`.
+pub fn on_path(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| in_search_path(name, &p))
+}
+
+fn in_search_path(name: &str, path: &OsStr) -> bool {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(path).any(|dir| is_executable(&dir.join(&file)))
+}
+
+#[cfg(unix)]
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    p.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(p: &Path) -> bool {
+    p.is_file()
 }
 
 pub fn is_possibly_live(last_activity: DateTime<Local>) -> bool {
@@ -174,6 +197,25 @@ mod tests {
     use super::*;
     use chrono::Duration;
     use std::path::PathBuf;
+
+    #[cfg(unix)]
+    #[test]
+    fn search_path_finds_only_executables() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ccr-on-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("fake-agx");
+        std::fs::write(&bin, "").unwrap();
+        let set_mode = |m| std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(m));
+
+        set_mode(0o644).unwrap();
+        assert!(!in_search_path("fake-agx", dir.as_os_str()));
+        set_mode(0o755).unwrap();
+        assert!(in_search_path("fake-agx", dir.as_os_str()));
+        assert!(!in_search_path("absent", dir.as_os_str()));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn truncate_under_max_is_passthrough() {
