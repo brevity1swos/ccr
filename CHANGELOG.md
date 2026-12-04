@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.10] - 2026-12-04
+
+### Bug Fixes
+
+- *(tui)* Show an install hint when agx is missing ([#17](https://github.com/brevity1swos/ccr/pull/17))
+
+
 ## [0.2.9] - 2026-10-27
 
 ### Bug Fixes
