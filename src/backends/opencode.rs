@@ -2,22 +2,28 @@
 //!
 //! OpenCode v2 stores sessions in a single SQLite database at
 //! `~/.local/share/opencode/opencode.db` (WAL mode, actively written by a
-//! background service while the TUI runs). Instead of opening the live
-//! database — which needs WAL recovery rights and takes locks that could
-//! disturb the service — every read works on a throwaway snapshot copy
-//! (WAL sidecar first, then the main db) that is deleted afterwards. That
-//! keeps `ccr` strictly read-only at rest and correct whether or not the
-//! service is running.
+//! background service while the TUI runs). Reads go straight at that file
+//! through a read-only connection, and every view — a scan, one session's
+//! turns, one session's raw rows — runs inside a single read transaction, so
+//! it sees one consistent version of the database even while the service
+//! commits. Nothing is copied, so a multi-gigabyte store costs no temporary
+//! space.
+//!
+//! Side effects, stated plainly because the old copy existed to avoid them:
+//! while the service is running its WAL index is present and this is a pure
+//! read. When the service is closed and the directory is writable, SQLite
+//! creates `-shm` and `-wal` beside the database for the duration of the
+//! read. If neither is possible the backend reports an error for that read
+//! instead of falling back to copying.
 
 use anyhow::{Context, Result, bail};
 use chrono::{Local, TimeZone};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use crate::backends::Backend;
 use crate::session::{
@@ -27,9 +33,10 @@ use crate::util::{OPENCODE_SESSION_FLAGS, is_possibly_live, pgrep_session_flags,
 
 pub struct OpencodeBackend;
 
-/// Unique suffix for snapshot dirs — `scan` runs on multiple threads
-/// (`scan_all` + the TUI warm-up) and on rayon, so pid alone is not enough.
-static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+/// How long a read waits for the writer's lock before failing. SQLite's WAL
+/// readers do not normally block on a writer, so this only covers checkpoint
+/// and recovery contention.
+const READ_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl OpencodeBackend {
     const NAME: &'static str = "opencode";
@@ -90,28 +97,28 @@ impl Backend for OpencodeBackend {
     /// (The trait's path-based [`Backend::all_turns_at`] cannot work here —
     /// see below.)
     fn all_turns(&self, s: &Session) -> Result<Vec<Turn>> {
-        let snap = Snapshot::open(&s.origin)?;
-        let conn = &snap.conn;
-        let mut stmt = conn
-            .prepare(
-                "SELECT type, data FROM session_message \
-                 WHERE session_id = ?1 AND type IN ('user','assistant') \
-                 ORDER BY seq",
-            )
-            .context("prepare session_message query")?;
-        let rows = stmt
-            .query_map([&s.id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .context("query session_message")?;
-        let mut turns = Vec::new();
-        for row in rows {
-            let (kind, data) = row.context("read session_message row")?;
-            if let Some(t) = turn_from_row(&kind, &data) {
-                turns.push(t);
+        read_view(&s.origin, |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT type, data FROM session_message \
+                     WHERE session_id = ?1 AND type IN ('user','assistant') \
+                     ORDER BY seq",
+                )
+                .context("prepare session_message query")?;
+            let rows = stmt
+                .query_map([&s.id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .context("query session_message")?;
+            let mut turns = Vec::new();
+            for row in rows {
+                let (kind, data) = row.context("read session_message row")?;
+                if let Some(t) = turn_from_row(&kind, &data) {
+                    turns.push(t);
+                }
             }
-        }
-        Ok(turns)
+            Ok(turns)
+        })
     }
 
     /// A bare path cannot say *which* session in the shared database to
@@ -127,40 +134,40 @@ impl Backend for OpencodeBackend {
     /// `ccr show` dumps the raw message rows as JSONL — the db itself is not
     /// plain text, so `cat`-ing the origin file would print binary garbage.
     fn show(&self, s: &Session) -> Result<String> {
-        let snap = Snapshot::open(&s.origin)?;
-        let conn = &snap.conn;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, type, seq, time_created, data FROM session_message \
-                 WHERE session_id = ?1 ORDER BY seq",
-            )
-            .context("prepare session_message query")?;
-        let rows = stmt
-            .query_map([&s.id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })
-            .context("query session_message")?;
-        let mut out = String::new();
-        for row in rows {
-            let (id, kind, seq, created, data) = row.context("read session_message row")?;
-            let data: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
-            let line = serde_json::json!({
-                "id": id,
-                "type": kind,
-                "seq": seq,
-                "time_created": created,
-                "data": data,
-            });
-            out.push_str(&line.to_string());
-            out.push('\n');
-        }
-        Ok(out)
+        read_view(&s.origin, |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, type, seq, time_created, data FROM session_message \
+                     WHERE session_id = ?1 ORDER BY seq",
+                )
+                .context("prepare session_message query")?;
+            let rows = stmt
+                .query_map([&s.id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })
+                .context("query session_message")?;
+            let mut out = String::new();
+            for row in rows {
+                let (id, kind, seq, created, data) = row.context("read session_message row")?;
+                let data: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+                let line = serde_json::json!({
+                    "id": id,
+                    "type": kind,
+                    "seq": seq,
+                    "time_created": created,
+                    "data": data,
+                });
+                out.push_str(&line.to_string());
+                out.push('\n');
+            }
+            Ok(out)
+        })
     }
 }
 
@@ -169,36 +176,58 @@ impl Backend for OpencodeBackend {
 /// tests can pass a fixture path without touching environment variables.
 fn scan_dir(dir: &Path) -> Result<Vec<Session>> {
     let db = dir.join("opencode.db");
-    if !db.exists() {
-        return Ok(Vec::new());
+    match std::fs::metadata(&db) {
+        // No store here: this backend simply has no sessions.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        // Anything else (permissions, I/O) is a real failure and must not look
+        // like an empty store.
+        Err(err) => {
+            return Err(err).with_context(|| format!("inspect {}", db.display()));
+        }
+        Ok(_) => {}
     }
-    let snap = Snapshot::open(&db)?;
-    let conn = &snap.conn;
+    read_view(&db, |conn| scan_connection(conn, &db))
+}
 
-    // Message rows grouped by session, seq-ordered.
-    let mut turns_by_session: HashMap<String, Vec<Turn>> = HashMap::new();
+/// One consistent read of the store: both queries below see the same committed
+/// version, so a session can never be listed from a generation its messages
+/// were not read from.
+fn scan_connection(conn: &Connection, db: &Path) -> Result<Vec<Session>> {
+    // Message rows grouped by session. Ordered here in memory rather than in
+    // SQL on purpose: `ORDER BY session_id, seq` over every message row makes
+    // SQLite sort the whole table into its temp store, which on a constrained
+    // $TMPDIR fails the read outright. The turns are materialised anyway, so
+    // sorting per session costs nothing extra.
+    let mut turns_by_session: HashMap<String, Vec<(i64, Turn)>> = HashMap::new();
     {
         let mut stmt = conn
             .prepare(
-                "SELECT session_id, type, data FROM session_message \
-                 WHERE type IN ('user','assistant') ORDER BY session_id, seq",
+                "SELECT session_id, seq, type, data FROM session_message \
+                 WHERE type IN ('user','assistant')",
             )
             .context("prepare session_message query")?;
         let rows = stmt
             .query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
             })
             .context("query session_message")?;
         for row in rows {
-            let (session_id, kind, data) = row.context("read session_message row")?;
+            let (session_id, seq, kind, data) = row.context("read session_message row")?;
             if let Some(t) = turn_from_row(&kind, &data) {
-                turns_by_session.entry(session_id).or_default().push(t);
+                turns_by_session
+                    .entry(session_id)
+                    .or_default()
+                    .push((seq, t));
             }
         }
+    }
+    for turns in turns_by_session.values_mut() {
+        turns.sort_by_key(|(seq, _)| *seq);
     }
 
     // Top-level, unarchived sessions — mirrors `opencode session list`
@@ -223,13 +252,18 @@ fn scan_dir(dir: &Path) -> Result<Vec<Session>> {
     let mut out = Vec::new();
     for row in rows {
         let (id, directory, time_updated) = row.context("read session_v2 row")?;
-        let turns = turns_by_session.remove(&id).unwrap_or_default();
+        let turns: Vec<Turn> = turns_by_session
+            .remove(&id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, turn)| turn)
+            .collect();
         out.push(build_session(
             &id,
             &directory,
             time_updated,
             &turns,
-            db.clone(),
+            db.to_path_buf(),
         ));
     }
     Ok(out)
@@ -332,52 +366,45 @@ fn extract_assistant_text(v: &Value) -> String {
     }
 }
 
-/// A throwaway copy of the live database, opened for reading. Dropping it
-/// deletes the copy; the original is never opened, locked, or written.
-struct Snapshot {
-    conn: Connection,
-    dir: PathBuf,
+/// Opens the store read-only. No copy, no write path: SQLite is told not to
+/// create or modify the database, and the busy timeout covers checkpoint and
+/// recovery contention rather than ordinary reads.
+fn open_readonly(db: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| {
+        format!(
+            "open {} read-only (a closed store needs its directory writable the \
+             first time, so SQLite can create the WAL index)",
+            db.display()
+        )
+    })?;
+    conn.busy_timeout(READ_BUSY_TIMEOUT)
+        .context("set busy timeout")?;
+    Ok(conn)
 }
 
-impl Snapshot {
-    fn open(db: &Path) -> Result<Self> {
-        let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("ccr-opencode-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-        // Copy the WAL sidecar first, the main db second: if OpenCode
-        // checkpoints in between, the db copy already contains the sidecar's
-        // commits (replayed frames are rejected by salt/checksum) instead of
-        // the db-first order, which can pair a pre-checkpoint db with a
-        // reset sidecar and silently miss the newest commits.
-        let file_name = db
-            .file_name()
-            .context("db has no file name")?
-            .to_string_lossy()
-            .into_owned();
-        let live_wal = db.with_file_name(format!("{file_name}-wal"));
-        if live_wal.exists() {
-            fs::copy(&live_wal, dir.join(format!("{file_name}-wal")))
-                .with_context(|| format!("copy {}", live_wal.display()))?;
-        }
-        fs::copy(db, dir.join(&file_name)).with_context(|| format!("copy {}", db.display()))?;
-        let conn = Connection::open(dir.join(&file_name))
-            .with_context(|| format!("open snapshot of {}", db.display()))?;
-        Ok(Self { conn, dir })
-    }
-}
-
-impl Drop for Snapshot {
-    fn drop(&mut self) {
-        // `conn` closes when the fields drop right after this body; on Unix
-        // unlink-while-open is fine, so no explicit close is needed.
-        fs::remove_dir_all(&self.dir).ok();
-    }
+/// Runs one view against a single read transaction. Without the transaction the
+/// two queries in a scan could straddle a commit and report a session whose
+/// messages came from a different version.
+fn read_view<T>(db: &Path, view: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let mut conn = open_readonly(db)?;
+    let txn = conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .context("begin read transaction")?;
+    let out = view(&txn)?;
+    // Nothing was written; ending the transaction only releases the snapshot.
+    drop(txn);
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::fs;
 
     /// Minimal schema with the columns the backend reads (the real db has
     /// more; the queries never touch them).
@@ -711,10 +738,11 @@ mod tests {
     }
 
     #[test]
-    fn wal_snapshots_open_cleanly() {
+    fn reads_a_live_wal_store_without_copying_it() {
         let dir = temp_dir("wal");
         // Hold the connection open across the scan: committed frames sit in
-        // the -wal sidecar, exactly like the live service leaves them.
+        // the -wal sidecar, exactly like the live service leaves them, so this
+        // also covers reading a store whose writer is still running.
         let conn = create_db(&dir);
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
         ins_session(&conn, "ses_w", "/p", 0);
@@ -724,5 +752,137 @@ mod tests {
         assert_eq!(sessions[0].title, "wal row");
         drop(conn);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    fn store_state(dir: &Path) -> Vec<(String, u64, i64)> {
+        let mut state: Vec<(String, u64, i64)> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let meta = entry.metadata().unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    meta.len(),
+                    meta.modified()
+                        .unwrap()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos() as i64,
+                )
+            })
+            .collect();
+        state.sort();
+        state
+    }
+
+    #[test]
+    fn reading_the_store_does_not_modify_it() {
+        let dir = temp_dir("readonly-untouched");
+        {
+            let conn = create_db(&dir);
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            ins_session(&conn, "ses_a", "/p", 0);
+            ins_msg(&conn, "ses_a", "user", 1, user_msg("hello"));
+        } // closes the writer: sidecars are gone, exactly as OpenCode leaves a closed store
+        let before = store_state(&dir);
+
+        let sessions = scan_dir(&dir).expect("scan ok");
+        assert_eq!(sessions.len(), 1);
+        let _ = all_turns_for(&dir, &sessions[0]);
+        let _ = show_for(&dir, &sessions[0]);
+
+        let after = store_state(&dir);
+        for (name, size, mtime) in &before {
+            let now = after
+                .iter()
+                .find(|(other, _, _)| other == name)
+                .unwrap_or_else(|| panic!("{name} disappeared"));
+            assert_eq!(
+                (&now.1, &now.2),
+                (size, mtime),
+                "{name} was written by a read"
+            );
+        }
+        // A closed WAL store has no index, so the read creates the two sidecars
+        // and nothing else; the database itself is untouched. This is the cost
+        // of reading in place instead of copying, and it is documented on the
+        // module.
+        let created: Vec<&str> = after
+            .iter()
+            .map(|(name, _, _)| name.as_str())
+            .filter(|name| !before.iter().any(|(was, _, _)| was == name))
+            .collect();
+        assert!(
+            created
+                .iter()
+                .all(|name| name.ends_with("-shm") || name.ends_with("-wal")),
+            "a read created unexpected files: {created:?}"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Runs through `read_view`, the function production uses, so removing the
+    /// transaction there fails this test: a commit landing between the two
+    /// queries of one view would show up as a changed count.
+    #[test]
+    fn one_view_sees_a_single_version_across_a_commit() {
+        let dir = temp_dir("readonly-version");
+        let writer = create_db(&dir);
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        ins_session(&writer, "ses_a", "/p", 0);
+        ins_msg(&writer, "ses_a", "user", 1, user_msg("first"));
+        let db = dir.join("opencode.db");
+
+        let (before, during) = read_view(&db, |conn| {
+            let count = |conn: &Connection| -> i64 {
+                conn.query_row("SELECT count(*) FROM session_message", [], |row| row.get(0))
+                    .unwrap()
+            };
+            let before = count(conn);
+            ins_session(&writer, "ses_b", "/p", 1);
+            ins_msg(&writer, "ses_b", "user", 1, user_msg("second"));
+            Ok((before, count(conn)))
+        })
+        .expect("read view");
+
+        assert_eq!(
+            before, during,
+            "one view must see one version even across a commit"
+        );
+        let next: i64 = read_view(&db, |conn| {
+            Ok(conn
+                .query_row("SELECT count(*) FROM session_message", [], |row| row.get(0))
+                .unwrap())
+        })
+        .unwrap();
+        assert_eq!(next, before + 1, "the next view sees the commit");
+        drop(writer);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_read_connection_refuses_writes() {
+        let dir = temp_dir("readonly-refuses");
+        {
+            let conn = create_db(&dir);
+            ins_session(&conn, "ses_a", "/p", 0);
+        }
+        let conn = open_readonly(&dir.join("opencode.db")).unwrap();
+        let write = conn.execute("DELETE FROM session_v2", []);
+        assert!(write.is_err(), "a read-only connection must reject writes");
+        drop(conn);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    fn all_turns_for(dir: &Path, session: &Session) -> Result<Vec<Turn>> {
+        OpencodeBackend
+            .all_turns(session)
+            .map_err(|err| err.context(format!("all_turns against {}", dir.display())))
+    }
+
+    fn show_for(dir: &Path, session: &Session) -> Result<String> {
+        OpencodeBackend
+            .show(session)
+            .map_err(|err| err.context(format!("show against {}", dir.display())))
     }
 }
