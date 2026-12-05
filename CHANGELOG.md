@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Bug Fixes
+
+- *(opencode)* Read the live database in place through a read-only connection
+  instead of copying it into `$TMPDIR`. The copy cost as much temporary space
+  as the whole store and could pair a WAL with a later database, returning a
+  state that never existed.
+- *(tests)* Isolate the OpenCode store in the Gemini CLI fixture, which
+  otherwise reads the developer's real sessions.
+
+### Performance
+
+- *(opencode)* Bound the scan's memory: newest turns per session instead of
+  every message of every session (890 MB to 8.5 MB on a 1 GiB store), and no
+  full-table sort inside SQLite.
+
 ## [0.2.12] - 2026-12-13
 
 ### Bug Fixes
