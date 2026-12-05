@@ -214,8 +214,10 @@ OpenCode v2 keeps every session in one SQLite database that its background
 service writes continuously (WAL mode). `ccr` reads that database in place
 through a read-only connection, one transaction per view, so every view comes
 from a single committed version and nothing is copied; the connection refuses
-writes. A read holds a WAL read mark while it runs, which can delay the
-service's checkpoints but never blocks it, and when the service is closed
+writes. A read holds a WAL read mark while it runs: a service that checkpoints
+passively is unaffected (its WAL grows until the read ends), while a writer that
+runs a blocking checkpoint can wait on the read for as long as it takes — which
+is why the scan is a single bounded pass. When the service is closed
 SQLite may create or reuse `-shm` / `-wal` beside the database to serve the
 read. `ccr path <id>` for an OpenCode session prints the db path; `ccr show
 <id>` dumps its raw message rows as JSONL instead of catting binary.
