@@ -2,34 +2,58 @@
 //!
 //! OpenCode v2 stores sessions in a single SQLite database at
 //! `~/.local/share/opencode/opencode.db` (WAL mode, actively written by a
-//! background service while the TUI runs). Instead of opening the live
-//! database — which needs WAL recovery rights and takes locks that could
-//! disturb the service — every read works on a throwaway snapshot copy
-//! (WAL sidecar first, then the main db) that is deleted afterwards. That
-//! keeps `ccr` strictly read-only at rest and correct whether or not the
-//! service is running.
+//! background service while the TUI runs). Reads go straight at that file
+//! through a read-only connection, and every view — a scan, one session's
+//! turns, one session's raw rows — runs inside a single read transaction, so
+//! it sees one consistent version of the database even while the service
+//! commits. Nothing is copied, so a multi-gigabyte store costs no temporary
+//! space.
+//!
+//! Side effects, stated plainly because the old copy existed to avoid them:
+//! while the service is running its WAL index is present and this is a pure
+//! read. When the service is closed and the directory is writable, SQLite
+//! creates `-shm` and `-wal` beside the database for the duration of the
+//! read. If neither is possible the backend reports an error for that read
+//! instead of falling back to copying.
 
 use anyhow::{Context, Result, bail};
 use chrono::{Local, TimeZone};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
-use std::fs;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use crate::backends::Backend;
 use crate::session::{
-    PLACEHOLDER_TITLE, PREVIEW_TURNS, Role, Session, TITLE_MAX, Turn, append_searchable,
+    PLACEHOLDER_TITLE, PREVIEW_TURNS, Role, SEARCHABLE_CAP, Session, TITLE_MAX, Turn,
+    append_searchable,
 };
 use crate::util::{OPENCODE_SESSION_FLAGS, is_possibly_live, pgrep_session_flags, truncate};
 
 pub struct OpencodeBackend;
 
-/// Unique suffix for snapshot dirs — `scan` runs on multiple threads
-/// (`scan_all` + the TUI warm-up) and on rayon, so pid alone is not enough.
-static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Turns the window may grow by before trimming is attempted again.
+const SEARCH_TRIM_DEFER: usize = 8;
+
+/// Older turns kept beyond what the cap needs, so a rendering that stops before a
+/// scalar too large to fit can still be completed: each older turn consumes at
+/// least one byte, and a rendering can end at most three bytes short.
+const SEARCH_TAIL_TURNS: usize = 3;
+
+/// Lower-bound floor, in scalars, below which the search window is never
+/// trimmed. The cap plus a few bytes is enough — the lower bound cannot exceed
+/// what the turn renders to, and a rendering can end at most three bytes short —
+/// while keeping the window small: a store of one-byte turns holds about that
+/// many entries.
+const SEARCH_FLOOR: usize = SEARCHABLE_CAP + 8;
+
+/// How long a read waits for the writer's lock before failing. SQLite's WAL
+/// readers do not normally block on a writer, so this only covers checkpoint
+/// and recovery contention.
+const READ_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl OpencodeBackend {
     const NAME: &'static str = "opencode";
@@ -90,28 +114,28 @@ impl Backend for OpencodeBackend {
     /// (The trait's path-based [`Backend::all_turns_at`] cannot work here —
     /// see below.)
     fn all_turns(&self, s: &Session) -> Result<Vec<Turn>> {
-        let snap = Snapshot::open(&s.origin)?;
-        let conn = &snap.conn;
-        let mut stmt = conn
-            .prepare(
-                "SELECT type, data FROM session_message \
-                 WHERE session_id = ?1 AND type IN ('user','assistant') \
-                 ORDER BY seq",
-            )
-            .context("prepare session_message query")?;
-        let rows = stmt
-            .query_map([&s.id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .context("query session_message")?;
-        let mut turns = Vec::new();
-        for row in rows {
-            let (kind, data) = row.context("read session_message row")?;
-            if let Some(t) = turn_from_row(&kind, &data) {
-                turns.push(t);
+        read_view(&s.origin, |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT type, data FROM session_message \
+                     WHERE session_id = ?1 AND type IN ('user','assistant') \
+                     ORDER BY seq",
+                )
+                .context("prepare session_message query")?;
+            let rows = stmt
+                .query_map([&s.id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .context("query session_message")?;
+            let mut turns = Vec::new();
+            for row in rows {
+                let (kind, data) = row.context("read session_message row")?;
+                if let Some(t) = turn_from_row(&kind, &data) {
+                    turns.push(t);
+                }
             }
-        }
-        Ok(turns)
+            Ok(turns)
+        })
     }
 
     /// A bare path cannot say *which* session in the shared database to
@@ -127,40 +151,40 @@ impl Backend for OpencodeBackend {
     /// `ccr show` dumps the raw message rows as JSONL — the db itself is not
     /// plain text, so `cat`-ing the origin file would print binary garbage.
     fn show(&self, s: &Session) -> Result<String> {
-        let snap = Snapshot::open(&s.origin)?;
-        let conn = &snap.conn;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, type, seq, time_created, data FROM session_message \
-                 WHERE session_id = ?1 ORDER BY seq",
-            )
-            .context("prepare session_message query")?;
-        let rows = stmt
-            .query_map([&s.id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })
-            .context("query session_message")?;
-        let mut out = String::new();
-        for row in rows {
-            let (id, kind, seq, created, data) = row.context("read session_message row")?;
-            let data: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
-            let line = serde_json::json!({
-                "id": id,
-                "type": kind,
-                "seq": seq,
-                "time_created": created,
-                "data": data,
-            });
-            out.push_str(&line.to_string());
-            out.push('\n');
-        }
-        Ok(out)
+        read_view(&s.origin, |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, type, seq, time_created, data FROM session_message \
+                     WHERE session_id = ?1 ORDER BY seq",
+                )
+                .context("prepare session_message query")?;
+            let rows = stmt
+                .query_map([&s.id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })
+                .context("query session_message")?;
+            let mut out = String::new();
+            for row in rows {
+                let (id, kind, seq, created, data) = row.context("read session_message row")?;
+                let data: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+                let line = serde_json::json!({
+                    "id": id,
+                    "type": kind,
+                    "seq": seq,
+                    "time_created": created,
+                    "data": data,
+                });
+                out.push_str(&line.to_string());
+                out.push('\n');
+            }
+            Ok(out)
+        })
     }
 }
 
@@ -169,34 +193,50 @@ impl Backend for OpencodeBackend {
 /// tests can pass a fixture path without touching environment variables.
 fn scan_dir(dir: &Path) -> Result<Vec<Session>> {
     let db = dir.join("opencode.db");
-    if !db.exists() {
-        return Ok(Vec::new());
+    match std::fs::metadata(&db) {
+        // No store here: this backend simply has no sessions.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        // Anything else (permissions, I/O) is a real failure and must not look
+        // like an empty store.
+        Err(err) => {
+            return Err(err).with_context(|| format!("inspect {}", db.display()));
+        }
+        Ok(_) => {}
     }
-    let snap = Snapshot::open(&db)?;
-    let conn = &snap.conn;
+    read_view(&db, |conn| scan_connection(conn, &db))
+}
 
-    // Message rows grouped by session, seq-ordered.
-    let mut turns_by_session: HashMap<String, Vec<Turn>> = HashMap::new();
+/// One consistent read of the store: both queries below see the same committed
+/// version, so a session can never be listed from a generation its messages
+/// were not read from.
+fn scan_connection(conn: &Connection, db: &Path) -> Result<Vec<Session>> {
+    // Message rows grouped by session. Ordered here in memory rather than in
+    // SQL on purpose: `ORDER BY session_id, seq` over every message row makes
+    // SQLite sort the whole table into its temp store, which on a constrained
+    // $TMPDIR fails the read outright. The turns are materialised anyway, so
+    // sorting per session costs nothing extra.
+    let mut turns_by_session: HashMap<String, SessionTurns> = HashMap::new();
     {
         let mut stmt = conn
             .prepare(
-                "SELECT session_id, type, data FROM session_message \
-                 WHERE type IN ('user','assistant') ORDER BY session_id, seq",
+                "SELECT session_id, seq, type, data FROM session_message \
+                 WHERE type IN ('user','assistant')",
             )
             .context("prepare session_message query")?;
         let rows = stmt
             .query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
             })
             .context("query session_message")?;
         for row in rows {
-            let (session_id, kind, data) = row.context("read session_message row")?;
+            let (session_id, seq, kind, data) = row.context("read session_message row")?;
             if let Some(t) = turn_from_row(&kind, &data) {
-                turns_by_session.entry(session_id).or_default().push(t);
+                turns_by_session.entry(session_id).or_default().push(seq, t);
             }
         }
     }
@@ -229,18 +269,165 @@ fn scan_dir(dir: &Path) -> Result<Vec<Session>> {
             &directory,
             time_updated,
             &turns,
-            db.clone(),
+            db.to_path_buf(),
         ));
     }
     Ok(out)
 }
 
 /// Assemble a `Session` from one `session_v2` row and its seq-ordered turns.
+/// What one session needs from its message rows.
+///
+/// Rows arrive in no guaranteed order — the scan deliberately reads them
+/// unordered so SQLite does not sort the whole table into its temp store — so
+/// nothing here may depend on arrival order, and nothing may cost more than
+/// O(log k) per row: a store of one-byte turns puts a hundred thousand entries in
+/// the search window, where an interior insert would be a memmove per row.
+///
+/// Each session therefore keeps a min-heap of the newest turns by `seq`, capped
+/// by a lower-bound budget, the newest `PREVIEW_TURNS` turns, the latest user
+/// text, and an exact count. Peak memory is bounded by sessions x budget rather
+/// than by the store.
+#[derive(Default)]
+struct SessionTurns {
+    count: usize,
+    /// Tiebreak for equal `seq` values, so the heap order is total.
+    order: u64,
+    /// The newest `PREVIEW_TURNS` turns, in no particular order (sorted when
+    /// read), kept apart from the search window so neither shrinks the other.
+    preview: Vec<(i64, Turn)>,
+    /// Min-heap by `seq` on the newest turns that can fill `SEARCHABLE_CAP`,
+    /// each carrying the lower bound on the bytes it renders to.
+    search: BinaryHeap<Reverse<(i64, u64, usize, String)>>,
+    /// Sum of the costs held in `search`.
+    search_bound: usize,
+    /// Window size at which trimming is attempted again. Lifting the four oldest
+    /// costs a handful of heap operations, so attempts are deferred: the window
+    /// grows by `SEARCH_TRIM_DEFER` turns between them, which bounds both the
+    /// extra memory and the per-row cost.
+    next_trim: usize,
+    /// Latest user turn, kept whether or not it survived the window: the title
+    /// must not change because a long session pushed it out.
+    title: Option<(i64, String)>,
+}
+
+impl SessionTurns {
+    fn push(&mut self, seq: i64, turn: Turn) {
+        self.count += 1;
+        self.order += 1;
+        if turn.role == Role::User && self.title.as_ref().is_none_or(|(latest, _)| seq > *latest) {
+            self.title = Some((seq, turn.text.clone()));
+        }
+        self.keep_preview(seq, &turn);
+        // The lower bound is the scalar count: `append_searchable` lowercases,
+        // and lowercasing can shrink text (`K` U+212A is three bytes and renders
+        // as one) as well as grow it, so raw bytes are not conservative. Every
+        // scalar the renderer emits is at least one byte, and lowercasing never
+        // merges scalars away, so the scalar count is.
+        let cost = turn.text.chars().count();
+        self.search_bound += cost;
+        self.search
+            .push(Reverse((seq, self.order, cost, turn.text)));
+        self.trim_search();
+    }
+
+    /// Drops the oldest turns while what is kept would still cover the cap with
+    /// headroom.
+    ///
+    /// The four oldest rows are lifted out once and topped up as they are
+    /// dropped, so each drop costs one pop rather than re-lifting the same four
+    /// every time. The oldest may only go if everything *before* those four still
+    /// reaches the floor: testing the single oldest against the floor is not
+    /// equivalent — when the newest turns already reach it on their own, that
+    /// test passes while the three turns a rendering needs after the cutoff are
+    /// gone — and counting rows kept in total is not equivalent either.
+    ///
+    /// Attempts are deferred because lifting rows costs a few heap operations:
+    /// the window grows by `SEARCH_TRIM_DEFER` turns between them, which bounds
+    /// both the extra memory and the cost per row.
+    fn trim_search(&mut self) {
+        if self.search.len() <= self.next_trim {
+            return;
+        }
+        let mut lifted = Vec::with_capacity(SEARCH_TAIL_TURNS + 1);
+        while lifted.len() < SEARCH_TAIL_TURNS + 1 {
+            match self.search.pop() {
+                Some(item) => lifted.push(item),
+                None => break,
+            }
+        }
+        while lifted.len() > SEARCH_TAIL_TURNS {
+            let oldest_sum: usize = lifted.iter().map(|Reverse((_, _, cost, _))| *cost).sum();
+            if self.search_bound - oldest_sum < SEARCH_FLOOR {
+                break;
+            }
+            if let Some(Reverse((_, _, dropped, _))) = lifted.first() {
+                self.search_bound -= *dropped;
+            }
+            lifted.remove(0);
+            while lifted.len() < SEARCH_TAIL_TURNS + 1 {
+                match self.search.pop() {
+                    Some(item) => lifted.push(item),
+                    None => break,
+                }
+            }
+        }
+        for item in lifted {
+            self.search.push(item);
+        }
+        self.next_trim = self.search.len() + SEARCH_TRIM_DEFER;
+    }
+
+    /// Keeps the newest `PREVIEW_TURNS` turns regardless of arrival order.
+    fn keep_preview(&mut self, seq: i64, turn: &Turn) {
+        if self.preview.len() < PREVIEW_TURNS {
+            self.preview.push((seq, turn.clone()));
+            return;
+        }
+        let oldest = self
+            .preview
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (other, _))| *other)
+            .map(|(index, (_, _))| index);
+        if let Some(index) = oldest
+            && seq > self.preview[index].0
+        {
+            self.preview[index] = (seq, turn.clone());
+        }
+    }
+
+    fn title(&self) -> Option<&str> {
+        self.title.as_ref().map(|(_, text)| text.as_str())
+    }
+
+    fn searchable(&self) -> String {
+        let mut ordered: Vec<(i64, u64, &String)> = self
+            .search
+            .iter()
+            .map(|Reverse((seq, order, _, text))| (*seq, *order, text))
+            .collect();
+        // Newest first: the cap keeps the most recent turns.
+        ordered.sort_unstable_by_key(|(seq, order, _)| (Reverse(*seq), Reverse(*order)));
+        let mut text = String::new();
+        for (_, _, body) in ordered {
+            append_searchable(&mut text, body);
+        }
+        text
+    }
+
+    fn preview(&self) -> Vec<Turn> {
+        let mut ordered: Vec<(i64, Turn)> = self.preview.clone();
+        ordered.sort_by_key(|(seq, _)| *seq);
+        ordered.into_iter().map(|(_, turn)| turn).collect()
+    }
+}
+
 fn build_session(
     id: &str,
     directory: &str,
     time_updated_ms: i64,
-    turns: &[Turn],
+    turns: &SessionTurns,
     origin: PathBuf,
 ) -> Session {
     let cwd = if directory.is_empty() {
@@ -249,32 +436,19 @@ fn build_session(
         PathBuf::from(directory)
     };
     let title = turns
-        .iter()
-        .rev()
-        .find(|t| t.role == Role::User)
-        .map(|t| truncate(&t.text, TITLE_MAX))
+        .title()
+        .map(|text| truncate(text, TITLE_MAX))
         .unwrap_or_else(|| PLACEHOLDER_TITLE.into());
     let last_activity = Local
         .timestamp_millis_opt(time_updated_ms)
         .single()
         .unwrap_or_else(|| Local.timestamp_opt(0, 0).unwrap());
 
-    let mut preview: VecDeque<Turn> = VecDeque::with_capacity(PREVIEW_TURNS);
-    // Newest-first so the SEARCHABLE_CAP keeps the most recent turns —
-    // the same "recent turns searchable" contract the file backends get
-    // from their tail-window scan. (There is no warm-up tier to backfill
-    // the older turns here; order inside the blob does not matter to the
-    // substring filter.)
-    let mut searchable = String::new();
-    for t in turns.iter().rev() {
-        append_searchable(&mut searchable, &t.text);
-    }
-    for t in turns {
-        if preview.len() == PREVIEW_TURNS {
-            preview.pop_front();
-        }
-        preview.push_back(t.clone());
-    }
+    // Newest-first, so the cap keeps the most recent turns — the same "recent
+    // turns searchable" contract the file backends get from their tail-window
+    // scan. Order inside the blob does not matter to the substring filter.
+    let searchable = turns.searchable();
+    let preview = turns.preview();
 
     Session {
         backend: OpencodeBackend::NAME,
@@ -282,10 +456,10 @@ fn build_session(
         cwd,
         title,
         last_activity,
-        // The scan reads every message row anyway (one bounded query), so
-        // unlike the tail-window file backends the count is exact.
-        message_count: Some(turns.len()),
-        preview: preview.into_iter().collect(),
+        // Every message row passes through the accumulator, so the count is
+        // exact even though nothing is retained per row.
+        message_count: Some(turns.count),
+        preview,
         possibly_live: is_possibly_live(last_activity),
         origin,
         searchable,
@@ -332,52 +506,47 @@ fn extract_assistant_text(v: &Value) -> String {
     }
 }
 
-/// A throwaway copy of the live database, opened for reading. Dropping it
-/// deletes the copy; the original is never opened, locked, or written.
-struct Snapshot {
-    conn: Connection,
-    dir: PathBuf,
+/// Opens the store read-only. No copy, no write path: SQLite is told not to
+/// create or modify the database, and the busy timeout covers checkpoint and
+/// recovery contention rather than ordinary reads.
+fn open_readonly(db: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| {
+        format!(
+            "open {} read-only (a closed store needs its directory writable the \
+             first time, so SQLite can create the WAL index)",
+            db.display()
+        )
+    })?;
+    conn.busy_timeout(READ_BUSY_TIMEOUT)
+        .context("set busy timeout")?;
+    Ok(conn)
 }
 
-impl Snapshot {
-    fn open(db: &Path) -> Result<Self> {
-        let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("ccr-opencode-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-        // Copy the WAL sidecar first, the main db second: if OpenCode
-        // checkpoints in between, the db copy already contains the sidecar's
-        // commits (replayed frames are rejected by salt/checksum) instead of
-        // the db-first order, which can pair a pre-checkpoint db with a
-        // reset sidecar and silently miss the newest commits.
-        let file_name = db
-            .file_name()
-            .context("db has no file name")?
-            .to_string_lossy()
-            .into_owned();
-        let live_wal = db.with_file_name(format!("{file_name}-wal"));
-        if live_wal.exists() {
-            fs::copy(&live_wal, dir.join(format!("{file_name}-wal")))
-                .with_context(|| format!("copy {}", live_wal.display()))?;
-        }
-        fs::copy(db, dir.join(&file_name)).with_context(|| format!("copy {}", db.display()))?;
-        let conn = Connection::open(dir.join(&file_name))
-            .with_context(|| format!("open snapshot of {}", db.display()))?;
-        Ok(Self { conn, dir })
-    }
-}
-
-impl Drop for Snapshot {
-    fn drop(&mut self) {
-        // `conn` closes when the fields drop right after this body; on Unix
-        // unlink-while-open is fine, so no explicit close is needed.
-        fs::remove_dir_all(&self.dir).ok();
-    }
+/// Runs one view against a single read transaction. Without the transaction the
+/// two queries in a scan could straddle a commit and report a session whose
+/// messages came from a different version.
+fn read_view<T>(db: &Path, view: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let mut conn = open_readonly(db)?;
+    let txn = conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .with_context(|| format!("begin read transaction on {}", db.display()))?;
+    // The path belongs on the failure: without it a WAL problem reads as a
+    // generic statement error.
+    let out = view(&txn).with_context(|| format!("read {}", db.display()))?;
+    // Nothing was written; ending the transaction only releases the snapshot.
+    drop(txn);
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::fs;
 
     /// Minimal schema with the columns the backend reads (the real db has
     /// more; the queries never touch them).
@@ -711,10 +880,11 @@ mod tests {
     }
 
     #[test]
-    fn wal_snapshots_open_cleanly() {
+    fn reads_a_live_wal_store_without_copying_it() {
         let dir = temp_dir("wal");
         // Hold the connection open across the scan: committed frames sit in
-        // the -wal sidecar, exactly like the live service leaves them.
+        // the -wal sidecar, exactly like the live service leaves them, so this
+        // also covers reading a store whose writer is still running.
         let conn = create_db(&dir);
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
         ins_session(&conn, "ses_w", "/p", 0);
@@ -724,5 +894,528 @@ mod tests {
         assert_eq!(sessions[0].title, "wal row");
         drop(conn);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    fn store_state(dir: &Path) -> Vec<(String, u64, i64)> {
+        let mut state: Vec<(String, u64, i64)> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let meta = entry.metadata().unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    meta.len(),
+                    meta.modified()
+                        .unwrap()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos() as i64,
+                )
+            })
+            .collect();
+        state.sort();
+        state
+    }
+
+    #[test]
+    fn a_turn_larger_than_the_cap_does_not_shrink_the_preview() {
+        let dir = temp_dir("accum-huge");
+        {
+            let conn = create_db(&dir);
+            ins_session(&conn, "ses_a", "/p", 0);
+            for seq in 1..=PREVIEW_TURNS as i64 {
+                ins_msg(
+                    &conn,
+                    "ses_a",
+                    "user",
+                    seq,
+                    user_msg(&format!("turn {seq}")),
+                );
+            }
+            let huge = "y".repeat(SEARCHABLE_CAP * 2);
+            ins_msg(
+                &conn,
+                "ses_a",
+                "assistant",
+                PREVIEW_TURNS as i64 + 1,
+                asst_msg(&huge),
+            );
+        }
+        let s = one_session(&dir);
+        assert_eq!(
+            s.preview.len(),
+            PREVIEW_TURNS,
+            "an oversized turn must not evict the preview window"
+        );
+        assert!(!s.searchable.is_empty());
+        assert!(s.searchable.len() <= SEARCHABLE_CAP);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn searchable_fills_its_cap_from_the_newest_turns() {
+        let dir = temp_dir("accum-search");
+        {
+            let conn = create_db(&dir);
+            ins_session(&conn, "ses_a", "/p", 0);
+            // Enough ~900-byte turns to exceed the cap several times over, each
+            // carrying a marker so the retained window is observable.
+            for seq in 1..=400i64 {
+                ins_msg(
+                    &conn,
+                    "ses_a",
+                    "user",
+                    seq,
+                    user_msg(&format!("old{seq} {}", "z".repeat(900))),
+                );
+            }
+        }
+        let s = one_session(&dir);
+        assert!(
+            s.searchable.len() >= SEARCHABLE_CAP - 2000,
+            "the searchable blob fills the cap: {}",
+            s.searchable.len()
+        );
+        assert!(s.searchable.len() <= SEARCHABLE_CAP);
+        assert!(
+            s.searchable.contains("old400"),
+            "the newest turns are the searchable ones"
+        );
+        assert!(
+            !s.searchable.contains("old1\n"),
+            "the oldest turns fall out of the window"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn turns_arriving_out_of_order_still_give_the_newest_title_and_preview() {
+        let dir = temp_dir("accum-shuffled");
+        {
+            let conn = create_db(&dir);
+            ins_session(&conn, "ses_a", "/p", 0);
+            for (seq, text) in [
+                (3, "third"),
+                (1, "first"),
+                (5, "fifth"),
+                (2, "second"),
+                (4, "fourth"),
+            ] {
+                ins_msg(&conn, "ses_a", "user", seq, user_msg(text));
+            }
+        }
+        let s = one_session(&dir);
+        assert_eq!(s.title, "fifth", "title is the newest user turn");
+        let texts: Vec<&str> = s.preview.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["first", "second", "third", "fourth", "fifth"],
+            "preview holds the newest turns, ascending by seq"
+        );
+        assert!(
+            s.searchable.find("fifth") < s.searchable.find("first"),
+            "searchable starts at the newest turn"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The pre-accumulator algorithm: every turn, newest first, appended with
+    /// the same helper. Output from the accumulator has to match this exactly.
+    fn reference_searchable(turns: &[(i64, String)]) -> String {
+        let mut ordered: Vec<&(i64, String)> = turns.iter().collect();
+        ordered.sort_by_key(|(seq, _)| *seq);
+        let mut text = String::new();
+        for (_, body) in ordered.iter().rev() {
+            append_searchable(&mut text, body);
+        }
+        text
+    }
+
+    /// Fixture rows that break a naive window: a pair of turns whose boundary
+    /// crosses the cap, an oversized turn, text that grows when lowercased
+    /// (`İ`), text that shrinks when lowercased (`K` U+212A is three bytes and
+    /// renders as one), four-byte scalars that leave a remainder at the cap, and
+    /// interleaved short turns.
+    fn adversarial_turns() -> Vec<(i64, String)> {
+        let mut turns: Vec<(i64, String)> = Vec::new();
+        turns.push((1, "İstanbul ".repeat(400))); // lowercases to a longer byte count
+        turns.push((2, "a".repeat(60_000)));
+        turns.push((3, "b".repeat(60_000))); // this pair straddles the cap
+        turns.push((4, "c".repeat(SEARCHABLE_CAP * 2)));
+        turns.push((5, "\u{212A}".repeat(30_000))); // 90 KB raw, 30 KB rendered
+        turns.push((6, "😀".repeat(9_000))); // 36 KB raw, four-byte scalars
+        for seq in 7..40 {
+            turns.push((seq, format!("short-{seq}")));
+        }
+        turns
+    }
+
+    fn scan_with_arrival_order(turns: &[(i64, String)], order: &[usize], name: &str) -> Session {
+        let dir = temp_dir(name);
+        {
+            let conn = create_db(&dir);
+            ins_session(&conn, "ses_a", "/p", 0);
+            for index in order {
+                let (seq, body) = &turns[*index];
+                if seq % 2 == 0 {
+                    ins_msg(&conn, "ses_a", "user", *seq, user_msg(body));
+                } else {
+                    ins_msg(&conn, "ses_a", "assistant", *seq, asst_msg(body));
+                }
+            }
+        }
+        let session = one_session(&dir);
+        fs::remove_dir_all(&dir).ok();
+        session
+    }
+
+    #[test]
+    fn searchable_matches_the_reference_renderer() {
+        let turns = adversarial_turns();
+        let order: Vec<usize> = (0..turns.len()).collect();
+        let session = scan_with_arrival_order(&turns, &order, "reference-order");
+
+        let expected = reference_searchable(&turns);
+        let actual = session.searchable.clone();
+        assert!(
+            actual == expected,
+            "accumulator {} bytes [{}] reference {} bytes [{}], first difference at byte {}",
+            actual.len(),
+            &actual[..actual.len().min(24)],
+            expected.len(),
+            &expected[..expected.len().min(24)],
+            actual
+                .bytes()
+                .zip(expected.bytes())
+                .position(|(a, b)| a != b)
+                .unwrap_or(actual.len().min(expected.len()))
+        );
+        assert!(session.searchable.len() <= SEARCHABLE_CAP);
+        assert!(
+            session.searchable.len() >= SEARCHABLE_CAP - 5000,
+            "the window must fill the cap: {}",
+            session.searchable.len()
+        );
+    }
+
+    /// A rendering that stops just before a four-byte scalar leaves up to three
+    /// bytes unused, and an older turn can still fill them. Dropping every turn
+    /// past the cutoff loses that tail: the reference renderer reaches the cap,
+    /// the window would stop three bytes short.
+    #[test]
+    fn a_rendering_that_ends_mid_scalar_is_completed_from_older_turns() {
+        let turns = vec![
+            (1, "xy".to_string()),
+            // 99,997 bytes of text then scalars that cannot fit, leaving the
+            // rendering three bytes short of the cap.
+            (
+                2,
+                format!("{}{}", "a".repeat(99_997), "\u{1F600}".repeat(11)),
+            ),
+        ];
+        let session = scan_with_arrival_order(&turns, &[1, 0], "reference-tail");
+        let expected = reference_searchable(&turns);
+
+        assert!(
+            session.searchable == expected,
+            "window {} bytes, reference {} bytes",
+            session.searchable.len(),
+            expected.len()
+        );
+        assert!(
+            session.searchable.ends_with("xy"),
+            "the tail turn's text completes the rendering"
+        );
+    }
+
+    /// The rendering spans two turns before it reaches the cap, and the tail that
+    /// completes it needs three more turns — one byte each, because each older
+    /// turn can only fit its separator before a four-byte scalar. A rule that
+    /// keeps a fixed number of turns in total keeps one tail turn too few and
+    /// stops a byte short of the reference.
+    #[test]
+    fn near_cap_tail_wider_than_the_row_count_matches_the_reference() {
+        let mut turns: Vec<(i64, String)> =
+            (1..=4).map(|seq| (seq, "\u{1F600}".to_string())).collect();
+        turns.push((
+            5,
+            format!("{}{}", "b".repeat(49_996), "\u{1F600}".repeat(11)),
+        ));
+        turns.push((6, "a".repeat(50_000)));
+
+        let expected = reference_searchable(&turns);
+        for (index, arrival) in [
+            (0, vec![0, 1, 2, 3, 4, 5]),
+            (1, vec![5, 4, 3, 2, 1, 0]),
+            (2, vec![3, 0, 5, 1, 4, 2]),
+        ] {
+            let session = scan_with_arrival_order(&turns, &arrival, &format!("wide-tail-{index}"));
+            assert!(
+                session.searchable == expected,
+                "arrival {index}: window {} bytes, reference {} bytes",
+                session.searchable.len(),
+                expected.len()
+            );
+        }
+    }
+
+    /// Why the number of retained tail turns matters: each emoji-only turn can
+    /// only contribute its separator, so one, two and three of them leave the
+    /// rendering 99,998, 99,999 and 100,000 bytes long. Ten rows in total, so the
+    /// deferred trim actually runs.
+    #[test]
+    fn the_number_of_tail_turns_changes_the_rendering() {
+        let mut turns: Vec<(i64, String)> =
+            (1..=9).map(|seq| (seq, "\u{1F600}".to_string())).collect();
+        turns.push((
+            10,
+            format!("{}{}", "a".repeat(99_997), "\u{1F600}".repeat(11)),
+        ));
+
+        let expected = reference_searchable(&turns);
+        assert_eq!(expected.len(), SEARCHABLE_CAP);
+
+        for (index, arrival) in [
+            (0, (0..turns.len()).collect::<Vec<_>>()),
+            (1, (0..turns.len()).rev().collect::<Vec<_>>()),
+        ] {
+            let session = scan_with_arrival_order(&turns, &arrival, &format!("tail-count-{index}"));
+            assert!(
+                session.searchable == expected,
+                "arrival {index}: window {} bytes, reference {} bytes",
+                session.searchable.len(),
+                expected.len()
+            );
+        }
+    }
+
+    /// Sweep of near-cap sessions: a long turn whose rendering stops short of the
+    /// cap, followed by tails of different lengths and widths, each scanned in two
+    /// arrival orders. Every one must equal the reference renderer byte for byte.
+    ///
+    /// This is the case that kept breaking the eviction rule: whether the newest
+    /// turns already reach the scalar floor decides how many turns the rendering
+    /// still needs after the cutoff, and a rule that counts rows kept in total
+    /// cannot see that.
+    #[test]
+    fn near_cap_sessions_match_the_reference_renderer() {
+        let tails = ["x", "yz", "\u{1F600}", "ab"];
+        let mut cases = 0;
+        for ascii in [99_993, 99_995, 99_997] {
+            for emoji in [1, 4, 8, 11] {
+                for tail_len in 0..6 {
+                    let mut turns: Vec<(i64, String)> = Vec::new();
+                    for index in 0..tail_len {
+                        turns.push((index as i64 + 1, tails[index % tails.len()].to_string()));
+                    }
+                    let newest = tail_len as i64 + 1;
+                    turns.push((
+                        newest,
+                        format!("{}{}", "a".repeat(ascii), "\u{1F600}".repeat(emoji)),
+                    ));
+                    let ascending: Vec<usize> = (0..turns.len()).collect();
+                    let mut descending = ascending.clone();
+                    descending.reverse();
+                    for arrival in [ascending, descending] {
+                        let name = format!("sweep-{ascii}-{emoji}-{tail_len}-{}", arrival[0]);
+                        let session = scan_with_arrival_order(&turns, &arrival, &name);
+                        let expected = reference_searchable(&turns);
+                        assert!(
+                            session.searchable == expected,
+                            "{name}: window {} bytes, reference {} bytes",
+                            session.searchable.len(),
+                            expected.len()
+                        );
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert!(cases >= 140, "the sweep must cover the cases: {cases}");
+    }
+
+    /// Shrink-prone text near the cap: with retention judged on raw bytes the
+    /// window keeps too few turns and the blob comes out short, because `K`
+    /// U+212A renders as a single byte.
+    #[test]
+    fn shrink_prone_text_still_fills_the_cap() {
+        let dir = temp_dir("reference-shrink");
+        {
+            let conn = create_db(&dir);
+            ins_session(&conn, "ses_a", "/p", 0);
+            for seq in 1..=40i64 {
+                let body = "\u{212A}".repeat(2_500);
+                ins_msg(&conn, "ses_a", "assistant", seq, asst_msg(&body));
+            }
+        }
+        let session = one_session(&dir);
+        assert!(
+            session.searchable.len() >= SEARCHABLE_CAP - 8,
+            "the cap must still be filled: {} bytes",
+            session.searchable.len()
+        );
+        assert!(
+            session.searchable.chars().all(|c| c == 'k' || c == '\n'),
+            "only the lowercased text and its separators belong here"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn searchable_does_not_depend_on_row_arrival_order() {
+        let turns = adversarial_turns();
+        let ascending: Vec<usize> = (0..turns.len()).collect();
+        let mut shuffled = ascending.clone();
+        shuffled.rotate_left(7);
+        shuffled.reverse();
+
+        let first = scan_with_arrival_order(&turns, &ascending, "reference-ascending");
+        let second = scan_with_arrival_order(&turns, &shuffled, "reference-shuffled");
+
+        assert_eq!(
+            first.searchable, second.searchable,
+            "arrival order changed the text"
+        );
+        let preview_of = |s: &Session| -> Vec<(Role, String)> {
+            s.preview.iter().map(|t| (t.role, t.text.clone())).collect()
+        };
+        assert_eq!(
+            preview_of(&first),
+            preview_of(&second),
+            "arrival order changed the preview"
+        );
+        assert_eq!(first.title, second.title, "arrival order changed the title");
+        assert_eq!(first.message_count, second.message_count);
+    }
+
+    #[test]
+    fn unicode_turns_are_counted_and_capped_without_breaking_chars() {
+        let dir = temp_dir("accum-unicode");
+        {
+            let conn = create_db(&dir);
+            ins_session(&conn, "ses_a", "/p", 0);
+            let umlauts = "äöüß".repeat(400); // ~3.2 KB of multibyte text
+            for seq in 1..=60i64 {
+                ins_msg(&conn, "ses_a", "assistant", seq, asst_msg(&umlauts));
+            }
+            ins_msg(&conn, "ses_a", "user", 61, user_msg("Grüße"));
+        }
+        let s = one_session(&dir);
+        assert_eq!(s.title, "Grüße");
+        assert!(s.searchable.len() <= SEARCHABLE_CAP);
+        assert!(s.searchable.is_char_boundary(s.searchable.len()));
+        assert_eq!(s.message_count, Some(61));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reading_the_store_does_not_modify_it() {
+        let dir = temp_dir("readonly-untouched");
+        {
+            let conn = create_db(&dir);
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            ins_session(&conn, "ses_a", "/p", 0);
+            ins_msg(&conn, "ses_a", "user", 1, user_msg("hello"));
+        } // closes the writer: sidecars are gone, exactly as OpenCode leaves a closed store
+        let before = store_state(&dir);
+
+        let sessions = scan_dir(&dir).expect("scan ok");
+        assert_eq!(sessions.len(), 1);
+        let _ = all_turns_for(&dir, &sessions[0]);
+        let _ = show_for(&dir, &sessions[0]);
+
+        let after = store_state(&dir);
+        for (name, size, mtime) in &before {
+            let now = after
+                .iter()
+                .find(|(other, _, _)| other == name)
+                .unwrap_or_else(|| panic!("{name} disappeared"));
+            assert_eq!(
+                (&now.1, &now.2),
+                (size, mtime),
+                "{name} was written by a read"
+            );
+        }
+        // A closed WAL store has no index, so the read creates the two sidecars
+        // and nothing else; the database itself is untouched. This is the cost
+        // of reading in place instead of copying, and it is documented on the
+        // module.
+        let created: Vec<&str> = after
+            .iter()
+            .map(|(name, _, _)| name.as_str())
+            .filter(|name| !before.iter().any(|(was, _, _)| was == name))
+            .collect();
+        assert!(
+            created
+                .iter()
+                .all(|name| name.ends_with("-shm") || name.ends_with("-wal")),
+            "a read created unexpected files: {created:?}"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Runs through `read_view`, the function production uses, so removing the
+    /// transaction there fails this test: a commit landing between the two
+    /// queries of one view would show up as a changed count.
+    #[test]
+    fn one_view_sees_a_single_version_across_a_commit() {
+        let dir = temp_dir("readonly-version");
+        let writer = create_db(&dir);
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        ins_session(&writer, "ses_a", "/p", 0);
+        ins_msg(&writer, "ses_a", "user", 1, user_msg("first"));
+        let db = dir.join("opencode.db");
+
+        let (before, during) = read_view(&db, |conn| {
+            let count = |conn: &Connection| -> i64 {
+                conn.query_row("SELECT count(*) FROM session_message", [], |row| row.get(0))
+                    .unwrap()
+            };
+            let before = count(conn);
+            ins_session(&writer, "ses_b", "/p", 1);
+            ins_msg(&writer, "ses_b", "user", 1, user_msg("second"));
+            Ok((before, count(conn)))
+        })
+        .expect("read view");
+
+        assert_eq!(
+            before, during,
+            "one view must see one version even across a commit"
+        );
+        let next: i64 = read_view(&db, |conn| {
+            Ok(conn
+                .query_row("SELECT count(*) FROM session_message", [], |row| row.get(0))
+                .unwrap())
+        })
+        .unwrap();
+        assert_eq!(next, before + 1, "the next view sees the commit");
+        drop(writer);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_read_connection_refuses_writes() {
+        let dir = temp_dir("readonly-refuses");
+        {
+            let conn = create_db(&dir);
+            ins_session(&conn, "ses_a", "/p", 0);
+        }
+        let conn = open_readonly(&dir.join("opencode.db")).unwrap();
+        let write = conn.execute("DELETE FROM session_v2", []);
+        assert!(write.is_err(), "a read-only connection must reject writes");
+        drop(conn);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    fn all_turns_for(dir: &Path, session: &Session) -> Result<Vec<Turn>> {
+        OpencodeBackend
+            .all_turns(session)
+            .map_err(|err| err.context(format!("all_turns against {}", dir.display())))
+    }
+
+    fn show_for(dir: &Path, session: &Session) -> Result<String> {
+        OpencodeBackend
+            .show(session)
+            .map_err(|err| err.context(format!("show against {}", dir.display())))
     }
 }
