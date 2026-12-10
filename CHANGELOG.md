@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.12] - 2026-12-10
+
+### Bug Fixes
+
+- *(tui)* Report a missing working directory on v and o ([#20](https://github.com/brevity1swos/ccr/pull/20))
+
+
 ## [0.2.11] - 2026-12-04
 
 ### Features
