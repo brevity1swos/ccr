@@ -34,6 +34,14 @@ const PREVIEW_LINES_PER_TURN: usize = 8;
 const AGX_MISSING_HINT: &str =
     " agx not on PATH — install from https://github.com/brevity1swos/agx";
 
+/// Footer hint when the session's working directory is gone (project deleted
+/// or moved). `v` and `o` both launch a process in that directory, and a
+/// missing cwd makes the spawn fail with `NotFound`, which would otherwise
+/// read as the tool being missing from PATH.
+fn missing_cwd_hint(s: &Session) -> Option<String> {
+    (!s.cwd.is_dir()).then(|| format!(" working directory {} no longer exists", s.cwd.display()))
+}
+
 fn dim<S: Into<std::borrow::Cow<'static, str>>>(s: S) -> Span<'static> {
     Span::styled(s, Style::default().fg(Color::DarkGray))
 }
@@ -382,10 +390,13 @@ pub fn run(sessions: Vec<Session>, backends: &[Box<dyn Backend>]) -> Result<AppA
                     if let Some(sel) = state.selected()
                         && let Some(s) = visible.get(sel)
                     {
-                        if on_path("agx") {
+                        if let Some(msg) = missing_cwd_hint(s) {
+                            status = Some(msg);
+                        } else if on_path("agx") {
                             break AppAction::View((*s).clone());
+                        } else {
+                            status = Some(AGX_MISSING_HINT.into());
                         }
-                        status = Some(AGX_MISSING_HINT.into());
                     }
                 }
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -415,7 +426,9 @@ pub fn run(sessions: Vec<Session>, backends: &[Box<dyn Backend>]) -> Result<AppA
                         && let Some(s) = visible.get(sel)
                     {
                         let targets = openin_targets(backends, s.backend);
-                        if targets.is_empty() {
+                        if let Some(msg) = missing_cwd_hint(s) {
+                            status = Some(msg);
+                        } else if targets.is_empty() {
                             status = Some(" no other tool to open this in".into());
                         } else {
                             mode = Mode::OpenIn {
@@ -1119,6 +1132,19 @@ mod tests {
 
     fn no_nicknames() -> HashMap<String, String> {
         HashMap::new()
+    }
+
+    #[test]
+    fn missing_cwd_hint_only_for_absent_dirs() {
+        let here = std::env::temp_dir();
+        assert_eq!(
+            missing_cwd_hint(&sess("t", here.to_str().unwrap(), "claude")),
+            None
+        );
+        let gone = here.join("ccr-test-no-such-dir-7f3a");
+        let hint = missing_cwd_hint(&sess("t", gone.to_str().unwrap(), "claude"))
+            .expect("hint for a missing cwd");
+        assert!(hint.contains("no longer exists") && hint.contains("ccr-test-no-such-dir-7f3a"));
     }
 
     #[test]

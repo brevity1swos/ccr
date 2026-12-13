@@ -159,6 +159,21 @@ fn spawn_resume(backend: &dyn Backend, s: &Session) -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
+/// Fail with a clear message when `s.cwd` is gone, before spawning a tool in
+/// it: otherwise the spawn's `NotFound` reads as the tool missing from PATH.
+/// The picker checks this too; this covers the cwd vanishing after that.
+fn require_cwd(s: &Session, action: &str) -> Result<()> {
+    if !s.cwd.is_dir() {
+        anyhow::bail!(
+            "cannot {action} for {} session {}: working directory `{}` does not exist",
+            s.backend,
+            s.id,
+            s.cwd.display()
+        );
+    }
+    Ok(())
+}
+
 fn run_export(id: &str, format: ExportFormat) -> Result<()> {
     let backends = all();
     let (backend, session) = find_session_and_backend(&backends, id)?;
@@ -397,6 +412,7 @@ fn launch_picker() -> Result<()> {
                 .and_then(|b| b.all_turns(&session).ok())
                 .unwrap_or_else(|| session.preview.clone());
             let prompt = handoff_prompt(&session, &turns);
+            require_cwd(&session, &format!("open it in {target}"))?;
             let status = by_name(&backends, target)
                 .with_context(|| format!("unknown backend `{target}`"))?
                 .open_with_prompt(&session.cwd, &prompt)
@@ -405,6 +421,7 @@ fn launch_picker() -> Result<()> {
             std::process::exit(status.code().unwrap_or(1));
         }
         AppAction::View(s) => {
+            require_cwd(&s, "view it in agx")?;
             let status = std::process::Command::new("agx")
                 .arg(&s.origin)
                 .current_dir(&s.cwd)
@@ -485,6 +502,17 @@ mod tests {
             origin: PathBuf::from("<t>"),
             searchable: String::new(),
         }
+    }
+
+    #[test]
+    fn require_cwd_rejects_missing_dir_without_blaming_path() {
+        let mut s = sample_session();
+        s.cwd = std::env::temp_dir();
+        assert!(require_cwd(&s, "view it in agx").is_ok());
+        s.cwd = std::env::temp_dir().join("ccr-test-no-such-dir-7f3a");
+        let err = require_cwd(&s, "view it in agx").unwrap_err().to_string();
+        assert!(err.contains("does not exist"), "{err}");
+        assert!(!err.contains("PATH") && !err.contains("install"), "{err}");
     }
 
     fn sample_turns() -> Vec<Turn> {
