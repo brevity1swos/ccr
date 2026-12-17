@@ -3,27 +3,32 @@
 //! OpenCode v2 stores sessions in a single SQLite database at
 //! `~/.local/share/opencode/opencode.db` (WAL mode, actively written by a
 //! background service while the TUI runs). Reads go straight at that file
-//! through a read-only connection, and every view — a scan, one session's
-//! turns, one session's raw rows — runs inside a single read transaction, so
-//! it sees one consistent version of the database even while the service
-//! commits. Nothing is copied, so a multi-gigabyte store costs no temporary
-//! space.
+//! through a read-only connection, and every view runs inside its own short
+//! read transaction: a scan reads the session rows first, then each session's
+//! messages, so it never holds a WAL read mark for the length of the whole
+//! scan (a writer that checkpoints with TRUNCATE waits exactly that long).
+//! Each view still sees one consistent version of what it reads. Nothing is
+//! copied, so a multi-gigabyte store costs no temporary space.
 //!
 //! Side effects, stated plainly because the old copy existed to avoid them:
 //! while the service is running its WAL index is present and this is a pure
-//! read. When the service is closed and the directory is writable, SQLite
-//! creates `-shm` and `-wal` beside the database for the duration of the
-//! read. If neither is possible the backend reports an error for that read
-//! instead of falling back to copying.
+//! read. When the store is closed and no sidecar is left, it is opened
+//! `immutable` so SQLite neither locks nor creates `-shm`/`-wal` beside the
+//! database (owned by another user, those files break the next OpenCode
+//! launch); a writer attaching in the instant between the check and the open
+//! is detected and the store reopened the ordinary way. If a WAL index is
+//! present but unreadable the backend reports an error for that read instead
+//! of falling back to copying.
 
 use anyhow::{Context, Result, bail};
 use chrono::{Local, TimeZone};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::Value;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::time::Duration;
 
 use crate::backends::Backend;
@@ -114,7 +119,8 @@ impl Backend for OpencodeBackend {
     /// (The trait's path-based [`Backend::all_turns_at`] cannot work here —
     /// see below.)
     fn all_turns(&self, s: &Session) -> Result<Vec<Turn>> {
-        read_view(&s.origin, |conn| {
+        let mut conn = open_readonly(&s.origin)?;
+        read_view(&mut conn, &s.origin, |conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT type, data FROM session_message \
@@ -151,7 +157,8 @@ impl Backend for OpencodeBackend {
     /// `ccr show` dumps the raw message rows as JSONL — the db itself is not
     /// plain text, so `cat`-ing the origin file would print binary garbage.
     fn show(&self, s: &Session) -> Result<String> {
-        read_view(&s.origin, |conn| {
+        let mut conn = open_readonly(&s.origin)?;
+        read_view(&mut conn, &s.origin, |conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, type, seq, time_created, data FROM session_message \
@@ -203,47 +210,35 @@ fn scan_dir(dir: &Path) -> Result<Vec<Session>> {
         }
         Ok(_) => {}
     }
-    read_view(&db, |conn| scan_connection(conn, &db))
+    let mut conn = open_readonly(&db)?;
+    // Two short views instead of one long one. The first lists the sessions
+    // (one consistent generation of the index); the second reads one session's
+    // messages per transaction, so the WAL read mark is released between
+    // sessions and a checkpointing writer is never held off for a whole scan.
+    // A message committed mid-scan is then visible to later sessions only,
+    // which is fine: each session is read as one version, and that is all a
+    // listing promises.
+    let rows = read_view(&mut conn, &db, session_rows)?;
+    let mut sessions = Vec::with_capacity(rows.len());
+    for (id, directory, time_updated) in rows {
+        let turns = read_view(&mut conn, &db, |conn| session_turns(conn, &id))?;
+        sessions.push(build_session(
+            &id,
+            &directory,
+            time_updated,
+            &turns,
+            db.clone(),
+        ));
+    }
+    Ok(sessions)
 }
 
-/// One consistent read of the store: both queries below see the same committed
-/// version, so a session can never be listed from a generation its messages
-/// were not read from.
-fn scan_connection(conn: &Connection, db: &Path) -> Result<Vec<Session>> {
-    // Message rows grouped by session. Ordered here in memory rather than in
-    // SQL on purpose: `ORDER BY session_id, seq` over every message row makes
-    // SQLite sort the whole table into its temp store, which on a constrained
-    // $TMPDIR fails the read outright. The turns are materialised anyway, so
-    // sorting per session costs nothing extra.
-    let mut turns_by_session: HashMap<String, SessionTurns> = HashMap::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT session_id, seq, type, data FROM session_message \
-                 WHERE type IN ('user','assistant')",
-            )
-            .context("prepare session_message query")?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })
-            .context("query session_message")?;
-        for row in rows {
-            let (session_id, seq, kind, data) = row.context("read session_message row")?;
-            if let Some(t) = turn_from_row(&kind, &data) {
-                turns_by_session.entry(session_id).or_default().push(seq, t);
-            }
-        }
-    }
-
-    // Top-level, unarchived sessions — mirrors `opencode session list`
-    // ("top-level sessions"): child sessions (forks, sub-runs) carry a
-    // parent_id and archived ones were dismissed in OpenCode's own UI.
+/// Top-level, unarchived sessions with the fields a listing shows.
+///
+/// Mirrors `opencode session list` ("top-level sessions"): child sessions
+/// (forks, sub-runs) carry a parent_id and archived ones were dismissed in
+/// OpenCode's own UI.
+fn session_rows(conn: &Connection) -> Result<Vec<(String, String, i64)>> {
     let mut stmt = conn
         .prepare(
             "SELECT id, directory, time_updated FROM session_v2 \
@@ -259,23 +254,49 @@ fn scan_connection(conn: &Connection, db: &Path) -> Result<Vec<Session>> {
             ))
         })
         .context("query session_v2")?;
-
     let mut out = Vec::new();
     for row in rows {
-        let (id, directory, time_updated) = row.context("read session_v2 row")?;
-        let turns = turns_by_session.remove(&id).unwrap_or_default();
-        out.push(build_session(
-            &id,
-            &directory,
-            time_updated,
-            &turns,
-            db.to_path_buf(),
-        ));
+        out.push(row.context("read session_v2 row")?);
     }
     Ok(out)
 }
 
-/// Assemble a `Session` from one `session_v2` row and its seq-ordered turns.
+/// Accumulate one session's turns.
+///
+/// Rows are read unordered on purpose: no `ORDER BY` means SQLite never sorts
+/// them into its temp store, and the accumulator does not depend on arrival
+/// order anyway. The seek is on OpenCode's `(session_id, type, seq)` index; a
+/// store without it would turn each session's read into a table scan.
+fn session_turns(conn: &Connection, session_id: &str) -> Result<SessionTurns> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT seq, type, data FROM session_message \
+             WHERE session_id = ?1 AND type IN ('user','assistant')",
+        )
+        .context("prepare session_message query")?;
+    let rows = stmt
+        .query_map([session_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .context("query session_message")?;
+    let mut turns = SessionTurns::default();
+    for row in rows {
+        let (seq, kind, data) = row.context("read session_message row")?;
+        if let Some(turn) = turn_from_row(&kind, &data) {
+            turns.push(seq, turn);
+        }
+    }
+    Ok(turns)
+}
+
+/// One retained turn in the search window: `(seq, arrival tiebreak, rendered
+/// lower bound, text)`.
+type SearchEntry = (i64, u64, usize, Rc<str>);
+
 /// What one session needs from its message rows.
 ///
 /// Rows arrive in no guaranteed order — the scan deliberately reads them
@@ -287,7 +308,8 @@ fn scan_connection(conn: &Connection, db: &Path) -> Result<Vec<Session>> {
 /// Each session therefore keeps a min-heap of the newest turns by `seq`, capped
 /// by a lower-bound budget, the newest `PREVIEW_TURNS` turns, the latest user
 /// text, and an exact count. Peak memory is bounded by sessions x budget rather
-/// than by the store.
+/// than by the store. The text itself is held once per turn and shared by
+/// reference (`Rc<str>`) between the title, the preview and the search window.
 #[derive(Default)]
 struct SessionTurns {
     count: usize,
@@ -295,10 +317,10 @@ struct SessionTurns {
     order: u64,
     /// The newest `PREVIEW_TURNS` turns, in no particular order (sorted when
     /// read), kept apart from the search window so neither shrinks the other.
-    preview: Vec<(i64, Turn)>,
+    preview: Vec<(i64, Role, Rc<str>)>,
     /// Min-heap by `seq` on the newest turns that can fill `SEARCHABLE_CAP`,
     /// each carrying the lower bound on the bytes it renders to.
-    search: BinaryHeap<Reverse<(i64, u64, usize, String)>>,
+    search: BinaryHeap<Reverse<SearchEntry>>,
     /// Sum of the costs held in `search`.
     search_bound: usize,
     /// Window size at which trimming is attempted again. Lifting the four oldest
@@ -308,26 +330,31 @@ struct SessionTurns {
     next_trim: usize,
     /// Latest user turn, kept whether or not it survived the window: the title
     /// must not change because a long session pushed it out.
-    title: Option<(i64, String)>,
+    title: Option<(i64, Rc<str>)>,
 }
 
 impl SessionTurns {
     fn push(&mut self, seq: i64, turn: Turn) {
         self.count += 1;
         self.order += 1;
-        if turn.role == Role::User && self.title.as_ref().is_none_or(|(latest, _)| seq > *latest) {
-            self.title = Some((seq, turn.text.clone()));
+        // One allocation per turn, shared by everything that keeps its text:
+        // cloning the `String` into the title and the preview would hold a long
+        // turn up to three times at once.
+        let Turn { role, text } = turn;
+        let text: Rc<str> = Rc::from(text);
+        if role == Role::User && self.title.as_ref().is_none_or(|(latest, _)| seq > *latest) {
+            self.title = Some((seq, Rc::clone(&text)));
         }
-        self.keep_preview(seq, &turn);
+        self.keep_preview(seq, role, &text);
         // The lower bound is the scalar count: `append_searchable` lowercases,
         // and lowercasing can shrink text (`K` U+212A is three bytes and renders
         // as one) as well as grow it, so raw bytes are not conservative. Every
         // scalar the renderer emits is at least one byte, and lowercasing never
         // merges scalars away, so the scalar count is.
-        let cost = turn.text.chars().count();
+        let cost = text.chars().count();
         self.search_bound += cost;
         self.search
-            .push(Reverse((seq, self.order, cost, turn.text)));
+            .push(Reverse((seq, self.order, cost, Rc::clone(&text))));
         self.trim_search();
     }
 
@@ -379,30 +406,30 @@ impl SessionTurns {
     }
 
     /// Keeps the newest `PREVIEW_TURNS` turns regardless of arrival order.
-    fn keep_preview(&mut self, seq: i64, turn: &Turn) {
+    fn keep_preview(&mut self, seq: i64, role: Role, text: &Rc<str>) {
         if self.preview.len() < PREVIEW_TURNS {
-            self.preview.push((seq, turn.clone()));
+            self.preview.push((seq, role, Rc::clone(text)));
             return;
         }
         let oldest = self
             .preview
             .iter()
             .enumerate()
-            .min_by_key(|(_, (other, _))| *other)
-            .map(|(index, (_, _))| index);
+            .min_by_key(|(_, (other, _, _))| *other)
+            .map(|(index, (_, _, _))| index);
         if let Some(index) = oldest
             && seq > self.preview[index].0
         {
-            self.preview[index] = (seq, turn.clone());
+            self.preview[index] = (seq, role, Rc::clone(text));
         }
     }
 
     fn title(&self) -> Option<&str> {
-        self.title.as_ref().map(|(_, text)| text.as_str())
+        self.title.as_ref().map(|(_, text)| &**text)
     }
 
     fn searchable(&self) -> String {
-        let mut ordered: Vec<(i64, u64, &String)> = self
+        let mut ordered: Vec<(i64, u64, &Rc<str>)> = self
             .search
             .iter()
             .map(|Reverse((seq, order, _, text))| (*seq, *order, text))
@@ -417,12 +444,19 @@ impl SessionTurns {
     }
 
     fn preview(&self) -> Vec<Turn> {
-        let mut ordered: Vec<(i64, Turn)> = self.preview.clone();
-        ordered.sort_by_key(|(seq, _)| *seq);
-        ordered.into_iter().map(|(_, turn)| turn).collect()
+        let mut ordered = self.preview.clone();
+        ordered.sort_by_key(|(seq, _, _)| *seq);
+        ordered
+            .into_iter()
+            .map(|(_, role, text)| Turn {
+                role,
+                text: text.to_string(),
+            })
+            .collect()
     }
 }
 
+/// Assemble a `Session` from one `session_v2` row and its accumulated turns.
 fn build_session(
     id: &str,
     directory: &str,
@@ -506,31 +540,106 @@ fn extract_assistant_text(v: &Value) -> String {
     }
 }
 
-/// Opens the store read-only. No copy, no write path: SQLite is told not to
-/// create or modify the database, and the busy timeout covers checkpoint and
-/// recovery contention rather than ordinary reads.
+/// Opens the store read-only, without leaving files behind.
+///
+/// A read-only connection to a WAL database needs the `-shm` index. When it is
+/// absent and the directory is writable, SQLite creates `-shm` and `-wal`; a
+/// read-only connection cannot checkpoint or delete them at close, so they
+/// stay. Created by another user (`sudo ccr list`) they are owned by that user
+/// and the next OpenCode launch fails with "attempt to write a readonly
+/// database"; in a directory we cannot write, the open fails outright, where
+/// the old copy used to work.
+///
+/// So when no sidecar exists (the store is closed and nobody is attached) the
+/// database is opened `immutable`: SQLite reads the main file without locking
+/// or creating anything. A writer attaching just after that check is caught by
+/// the second look below and the store is reopened the ordinary way; a writer
+/// attaching later than that is the residual race this trades for never
+/// touching another user's directory.
 fn open_readonly(db: &Path) -> Result<Connection> {
-    let conn = Connection::open_with_flags(
-        db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .with_context(|| {
-        format!(
-            "open {} read-only (a closed store needs its directory writable the \
-             first time, so SQLite can create the WAL index)",
-            db.display()
-        )
-    })?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if !has_sidecars(db) {
+        let conn =
+            Connection::open_with_flags(immutable_uri(db), flags | OpenFlags::SQLITE_OPEN_URI)
+                .with_context(|| format!("open {} immutably read-only", db.display()))?;
+        conn.busy_timeout(READ_BUSY_TIMEOUT)
+            .context("set busy timeout")?;
+        if !has_sidecars(db) {
+            return Ok(conn);
+        }
+        // A writer attached between the check and the open: an immutable read
+        // would not see its WAL. Reopen through the ordinary path.
+        drop(conn);
+    }
+    let conn = Connection::open_with_flags(db, flags)
+        .with_context(|| format!("open {} read-only", db.display()))?;
     conn.busy_timeout(READ_BUSY_TIMEOUT)
         .context("set busy timeout")?;
     Ok(conn)
 }
 
-/// Runs one view against a single read transaction. Without the transaction the
-/// two queries in a scan could straddle a commit and report a session whose
-/// messages came from a different version.
-fn read_view<T>(db: &Path, view: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    let mut conn = open_readonly(db)?;
+/// `db` with a sidecar suffix appended (`-wal`, `-shm`, `-journal`).
+fn sidecar(db: &Path, suffix: &str) -> PathBuf {
+    let mut path = db.as_os_str().to_owned();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
+/// Whether any of SQLite's own files sit beside the store. One of them means a
+/// connection may be attached, or a crashed one left a WAL or a hot journal:
+/// exactly the state an immutable read would ignore.
+fn has_sidecars(db: &Path) -> bool {
+    ["-wal", "-shm", "-journal"]
+        .iter()
+        .any(|suffix| sidecar(db, suffix).exists())
+}
+
+/// `db` as the path part of a SQLite URI.
+///
+/// A URI path is literal except for `%` escapes, `?` and `#`, so those are the
+/// bytes that must be encoded. Everything outside printable ASCII is encoded
+/// too, which keeps a non-UTF-8 file name byte-exact on Unix instead of routing
+/// it through `to_string_lossy`. On Windows the separators become forward
+/// slashes and a drive path gets the leading slash SQLite documents.
+fn uri_path(db: &Path) -> String {
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(db.as_os_str()).to_vec();
+    #[cfg(not(unix))]
+    let bytes = db.to_string_lossy().into_owned().into_bytes();
+    let mut path = String::with_capacity(bytes.len());
+    for byte in bytes {
+        match byte {
+            b'%' => path.push_str("%25"),
+            b'?' => path.push_str("%3F"),
+            b'#' => path.push_str("%23"),
+            b'\\' => path.push('/'),
+            b'!'..=b'~' => path.push(byte as char),
+            other => path.push_str(&format!("%{other:02X}")),
+        }
+    }
+    // A drive path needs the leading slash SQLite documents; a relative one
+    // must stay relative.
+    if cfg!(windows)
+        && path.as_bytes().get(1) == Some(&b':')
+        && path.as_bytes()[0].is_ascii_alphabetic()
+    {
+        path.insert(0, '/');
+    }
+    path
+}
+
+fn immutable_uri(db: &Path) -> String {
+    format!("file:{}?immutable=1", uri_path(db))
+}
+
+/// Runs one view against a single read transaction on `conn`. Without the
+/// transaction two queries in one view could straddle a commit and report a
+/// session whose messages came from a different version.
+fn read_view<T>(
+    conn: &mut Connection,
+    db: &Path,
+    view: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
     let txn = conn
         .transaction_with_behavior(TransactionBehavior::Deferred)
         .with_context(|| format!("begin read transaction on {}", db.display()))?;
@@ -569,7 +678,12 @@ mod tests {
                 seq integer NOT NULL,
                 time_created integer NOT NULL,
                 data text NOT NULL
-             );",
+             );
+             -- As in the real store: a per-session read seeks this index.
+             CREATE UNIQUE INDEX session_message_session_seq_idx
+                ON session_message (session_id, seq);
+             CREATE INDEX session_message_session_type_seq_idx
+                ON session_message (session_id, type, seq);",
         )
         .unwrap();
         conn
@@ -982,7 +1096,7 @@ mod tests {
             "the newest turns are the searchable ones"
         );
         assert!(
-            !s.searchable.contains("old1\n"),
+            !s.searchable.contains("old1 "),
             "the oldest turns fall out of the window"
         );
         fs::remove_dir_all(&dir).ok();
@@ -1037,13 +1151,14 @@ mod tests {
     /// renders as one), four-byte scalars that leave a remainder at the cap, and
     /// interleaved short turns.
     fn adversarial_turns() -> Vec<(i64, String)> {
-        let mut turns: Vec<(i64, String)> = Vec::new();
-        turns.push((1, "İstanbul ".repeat(400))); // lowercases to a longer byte count
-        turns.push((2, "a".repeat(60_000)));
-        turns.push((3, "b".repeat(60_000))); // this pair straddles the cap
-        turns.push((4, "c".repeat(SEARCHABLE_CAP * 2)));
-        turns.push((5, "\u{212A}".repeat(30_000))); // 90 KB raw, 30 KB rendered
-        turns.push((6, "😀".repeat(9_000))); // 36 KB raw, four-byte scalars
+        let mut turns: Vec<(i64, String)> = vec![
+            (1, "İstanbul ".repeat(400)), // lowercases to a longer byte count
+            (2, "a".repeat(60_000)),
+            (3, "b".repeat(60_000)), // this pair straddles the cap
+            (4, "c".repeat(SEARCHABLE_CAP * 2)),
+            (5, "\u{212A}".repeat(30_000)), // 90 KB raw, 30 KB rendered
+            (6, "😀".repeat(9_000)),        // 36 KB raw, four-byte scalars
+        ];
         for seq in 7..40 {
             turns.push((seq, format!("short-{seq}")));
         }
@@ -1321,8 +1436,14 @@ mod tests {
 
         let sessions = scan_dir(&dir).expect("scan ok");
         assert_eq!(sessions.len(), 1);
-        let _ = all_turns_for(&dir, &sessions[0]);
-        let _ = show_for(&dir, &sessions[0]);
+        let turns = all_turns_for(&dir, &sessions[0]).expect("all_turns");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].text, "hello");
+        let shown = show_for(&dir, &sessions[0]).expect("show");
+        assert!(
+            shown.contains("\"hello\""),
+            "show dumps the row data: {shown}"
+        );
 
         let after = store_state(&dir);
         for (name, size, mtime) in &before {
@@ -1336,27 +1457,60 @@ mod tests {
                 "{name} was written by a read"
             );
         }
-        // A closed WAL store has no index, so the read creates the two sidecars
-        // and nothing else; the database itself is untouched. This is the cost
-        // of reading in place instead of copying, and it is documented on the
-        // module.
+        // A closed store is read immutably: no WAL index is needed and SQLite
+        // creates nothing beside the database.
         let created: Vec<&str> = after
             .iter()
             .map(|(name, _, _)| name.as_str())
             .filter(|name| !before.iter().any(|(was, _, _)| was == name))
             .collect();
         assert!(
-            created
-                .iter()
-                .all(|name| name.ends_with("-shm") || name.ends_with("-wal")),
-            "a read created unexpected files: {created:?}"
+            created.is_empty(),
+            "a read created files beside the store: {created:?}"
         );
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// Runs through `read_view`, the function production uses, so removing the
-    /// transaction there fails this test: a commit landing between the two
-    /// queries of one view would show up as a changed count.
+    #[test]
+    fn a_closed_store_is_read_without_creating_sidecars() {
+        let dir = temp_dir("no-sidecars");
+        {
+            let conn = create_db(&dir);
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            ins_session(&conn, "ses_a", "/p", 0);
+            ins_msg(&conn, "ses_a", "user", 1, user_msg("closed"));
+        }
+        let before = store_state(&dir);
+        let s = one_session(&dir);
+        assert_eq!(s.title, "closed");
+        assert_eq!(store_state(&dir), before, "a read left files behind");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_store_in_a_read_only_directory_is_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("read-only-dir");
+        {
+            let conn = create_db(&dir);
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            ins_session(&conn, "ses_a", "/p", 0);
+            ins_msg(&conn, "ses_a", "user", 1, user_msg("unwritable"));
+        }
+        let restore = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let scanned = scan_dir(&dir);
+        // Restored before asserting: a failure must not leave an undeletable dir.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(restore)).unwrap();
+        let sessions = scanned.expect("a read-only directory must still be readable");
+        assert_eq!(sessions.len(), 1);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Runs through `read_view` and a real read transaction, so removing the
+    /// transaction fails this test: a commit landing between the two reads of
+    /// one view would show up as a changed count.
     #[test]
     fn one_view_sees_a_single_version_across_a_commit() {
         let dir = temp_dir("readonly-version");
@@ -1365,8 +1519,9 @@ mod tests {
         ins_session(&writer, "ses_a", "/p", 0);
         ins_msg(&writer, "ses_a", "user", 1, user_msg("first"));
         let db = dir.join("opencode.db");
+        let mut conn = open_readonly(&db).unwrap();
 
-        let (before, during) = read_view(&db, |conn| {
+        let (before, during) = read_view(&mut conn, &db, |conn| {
             let count = |conn: &Connection| -> i64 {
                 conn.query_row("SELECT count(*) FROM session_message", [], |row| row.get(0))
                     .unwrap()
@@ -1382,13 +1537,14 @@ mod tests {
             before, during,
             "one view must see one version even across a commit"
         );
-        let next: i64 = read_view(&db, |conn| {
+        let next: i64 = read_view(&mut conn, &db, |conn| {
             Ok(conn
                 .query_row("SELECT count(*) FROM session_message", [], |row| row.get(0))
                 .unwrap())
         })
         .unwrap();
         assert_eq!(next, before + 1, "the next view sees the commit");
+        drop(conn);
         drop(writer);
         fs::remove_dir_all(&dir).ok();
     }

@@ -10,6 +10,10 @@ All notable changes to this project will be documented in this file.
   instead of copying it into `$TMPDIR`. The copy cost as much temporary space
   as the whole store and could pair a WAL with a later database, returning a
   state that never existed.
+- *(opencode)* Leave no files beside the store: a closed database is opened
+  immutably instead of letting SQLite create `-shm`/`-wal` for a read-only
+  connection that cannot remove them (owned by another user, they break the
+  next OpenCode launch), and a store in a read-only directory stays readable.
 - *(tests)* Isolate the OpenCode store in the Gemini CLI fixture, which
   otherwise reads the developer's real sessions.
 
@@ -18,6 +22,9 @@ All notable changes to this project will be documented in this file.
 - *(opencode)* Bound the scan's memory: newest turns per session instead of
   every message of every session (890 MB to 8.5 MB on a 1 GiB store), and no
   full-table sort inside SQLite.
+- *(opencode)* Read in short per-session transactions instead of one spanning
+  the whole scan, so a writer that checkpoints with TRUNCATE is never held off
+  for the duration of a scan.
 
 ## [0.2.12] - 2026-12-13
 
