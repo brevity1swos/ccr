@@ -211,12 +211,16 @@ including message replacements, content edits, and rewinds. Legacy JSON
 sessions remain supported.
 
 OpenCode v2 keeps every session in one SQLite database that its background
-service writes continuously (WAL mode). `ccr` never opens the live database:
-each read works on a throwaway snapshot copy (WAL sidecar first, then the db)
-that is deleted right after, so the store stays strictly read-only at rest
-and no lock is ever taken against a running OpenCode. `ccr path <id>` for an
-OpenCode session prints the db path; `ccr show <id>` dumps its raw message
-rows as JSONL instead of catting binary.
+service writes continuously (WAL mode). `ccr` reads that database in place
+through a read-only connection, one transaction per view, so every view comes
+from a single committed version and nothing is copied; the connection refuses
+writes. A read holds a WAL read mark while it runs: a service that checkpoints
+passively is unaffected (its WAL grows until the read ends), while a writer that
+runs a blocking checkpoint can wait on the read for as long as it takes — which
+is why the scan is a single bounded pass. When the service is closed
+SQLite may create or reuse `-shm` / `-wal` beside the database to serve the
+read. `ccr path <id>` for an OpenCode session prints the db path; `ccr show
+<id>` dumps its raw message rows as JSONL instead of catting binary.
 
 For each session `ccr` extracts:
 

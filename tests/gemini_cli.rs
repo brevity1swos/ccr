@@ -64,9 +64,8 @@ impl Fixture {
             .env("CCR_CLAUDE_DIR", self.root.join("no-claude"))
             .env("CCR_CODEX_DIR", self.root.join("no-codex"))
             .env("CCR_GEMINI_DIR", self.root.join("gemini"))
-            // Without this the OpenCode backend falls back to the real
-            // ~/.local/share/opencode and copies that live db into $TMPDIR
-            // for every listing — multi-GB on a developer machine.
+            // Without this the OpenCode backend reads the developer's real
+            // ~/.local/share/opencode store for every listing.
             .env("CCR_OPENCODE_DIR", self.root.join("no-opencode"))
             .env(
                 "PATH",

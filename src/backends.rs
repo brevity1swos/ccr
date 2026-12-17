@@ -107,7 +107,7 @@ pub fn scan_all(backends: &[Box<dyn Backend>]) -> Vec<Session> {
         .flat_map(|b| match b.scan() {
             Ok(sessions) => sessions,
             Err(e) => {
-                eprintln!("ccr: {} backend scan failed: {e}", b.name());
+                eprintln!("ccr: {} backend scan failed: {e:#}", b.name());
                 Vec::new()
             }
         })
